@@ -6,7 +6,7 @@ import logging
 import re
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from inspect import isawaitable
 from math import ceil
@@ -41,6 +41,9 @@ _CONNECTION_NOTICE_INTERVAL_SECONDS = 15 * 60
 _CONTRACT_QUERY_TIMEOUT_SECONDS = 2.0
 _CONTRACT_QUERY_LOCK_TIMEOUT_SECONDS = 0.5
 _KLINE_INITIALIZATION_BATCH = 8
+_MARKET_DEMAND_TTL_SECONDS = 600.0
+_MAX_MARKET_DEMANDS_PER_USER = 256
+_MAX_MARKET_GROUPS_PER_USER = 8
 
 
 class _KlineInitializing(RuntimeError):
@@ -81,6 +84,27 @@ class MarketBars:
     bars: list[Bar]
     source: str
     updated_at_ns: int | None
+
+
+@dataclass(frozen=True)
+class MarketBarDemand:
+    symbol: str
+    duration_seconds: int
+    count: int
+
+
+@dataclass(frozen=True)
+class MarketGroupDemand:
+    user_id: str
+    durations: frozenset[int]
+    group_id: int | None
+
+
+@dataclass
+class _UserMarketDemand:
+    last_seen: float
+    bars: OrderedDict[tuple[str, int], int] = field(default_factory=OrderedDict)
+    groups: OrderedDict[tuple[frozenset[int], int | None], None] = field(default_factory=OrderedDict)
 
 
 class MarketSourceJob(Protocol):
@@ -188,6 +212,9 @@ class TqClient:
         self._status_lock = Lock()
         self._contract_states: dict[str, tuple[float, str]] = {}
         self._excluded_symbols: frozenset[str] = frozenset()
+        self._market_demand_lock = Lock()
+        self._market_demands: dict[str, _UserMarketDemand] = {}
+        self._market_sync_notifier: Callable[[], None] | None = None
 
     @property
     def credential_revision(self) -> int:
@@ -196,6 +223,94 @@ class TqClient:
     @property
     def credentials_blocked(self) -> bool:
         return self._credential_error is not None
+
+    def set_market_sync_notifier(self, notifier: Callable[[], None] | None) -> None:
+        self._market_sync_notifier = notifier
+
+    def mark_market_bar_demand(
+        self, user_id: str, symbol: str, duration_seconds: int, count: int,
+        *, now: float | None = None,
+    ) -> None:
+        if not user_id or not symbol or duration_seconds <= 0 or count <= 0:
+            return
+        now = monotonic() if now is None else now
+        key = (symbol, duration_seconds)
+        with self._market_demand_lock:
+            demand = self._market_demands.setdefault(user_id, _UserMarketDemand(now))
+            demand.last_seen = now
+            demand.bars[key] = max(count, demand.bars.get(key, 0))
+            demand.bars.move_to_end(key)
+            while len(demand.bars) > _MAX_MARKET_DEMANDS_PER_USER:
+                demand.bars.popitem(last=False)
+        self._notify_market_sync()
+
+    def mark_market_group_demand(
+        self, user_id: str, durations: frozenset[int], group_id: int | None,
+        *, now: float | None = None,
+    ) -> None:
+        if not user_id or not durations:
+            return
+        selection = (durations, group_id)
+        now = monotonic() if now is None else now
+        with self._market_demand_lock:
+            demand = self._market_demands.setdefault(user_id, _UserMarketDemand(now))
+            demand.last_seen = now
+            demand.groups[selection] = None
+            demand.groups.move_to_end(selection)
+            while len(demand.groups) > _MAX_MARKET_GROUPS_PER_USER:
+                demand.groups.popitem(last=False)
+        self._notify_market_sync()
+
+    def active_market_demands(
+        self, *, now: float | None = None,
+    ) -> tuple[list[MarketBarDemand], list[MarketGroupDemand]]:
+        current = monotonic() if now is None else now
+        bars: list[MarketBarDemand] = []
+        groups: list[MarketGroupDemand] = []
+        with self._market_demand_lock:
+            expired = [
+                user_id for user_id, demand in self._market_demands.items()
+                if current - demand.last_seen >= _MARKET_DEMAND_TTL_SECONDS
+            ]
+            for user_id in expired:
+                self._market_demands.pop(user_id, None)
+            for user_id, demand in self._market_demands.items():
+                bars.extend(
+                    MarketBarDemand(symbol, duration, count)
+                    for (symbol, duration), count in demand.bars.items()
+                )
+                groups.extend(
+                    MarketGroupDemand(user_id, durations, group_id)
+                    for durations, group_id in demand.groups
+                )
+        return bars, groups
+
+    def seconds_until_market_demand_expiry(self, *, now: float | None = None) -> float | None:
+        current = monotonic() if now is None else now
+        with self._market_demand_lock:
+            if not self._market_demands:
+                return None
+            expires_at = min(
+                demand.last_seen + _MARKET_DEMAND_TTL_SECONDS
+                for demand in self._market_demands.values()
+            )
+        return max(0.0, expires_at - current)
+
+    def contract_directory_refresh_requested(self) -> bool:
+        directory = self._contract_directory
+        return directory is not None and directory.refresh_requested()
+
+    def contract_directory_needs_refresh(self) -> bool:
+        directory = self._contract_directory
+        return directory is not None and directory.needs_refresh()
+
+    def _notify_market_sync(self) -> None:
+        notifier = self._market_sync_notifier
+        if notifier is not None:
+            try:
+                notifier()
+            except RuntimeError:
+                logger.debug("行情订阅唤醒已关闭")
 
     @staticmethod
     def validate_credentials(username: str, password: str) -> None:
@@ -229,6 +344,7 @@ class TqClient:
         self._credentials_restart.set()
         self._credential_revision += 1
         self._set_connection_phase("connecting")
+        self._notify_market_sync()
 
     def _set_connection_phase(self, phase: str) -> None:
         with self._connection_lock:
@@ -783,10 +899,12 @@ class TqClient:
             directory = self._contract_directory
             if not directory.validation_ready():
                 directory.request_refresh()
+                self._notify_market_sync()
                 raise MarketDataUnavailable("本地合约目录正在同步，请稍后重试验证")
             record = directory.get(to_tq_symbol(symbol))
             if record is None or record.expires_at <= time():
                 directory.request_refresh()
+                self._notify_market_sync()
                 raise ContractUnavailable(f"{symbol} 不在当前可用合约目录中或已下市；后台将刷新目录，请核对代码")
             match = re.fullmatch(r"CZCE\.[A-Z]+(\d{2})(\d{2})", symbol.upper())
             if match and (record.delivery_year != 2000 + int(match[1]) or record.delivery_month != int(match[2])):
@@ -858,6 +976,7 @@ class TqClient:
             symbols = self._contract_directory.candidates(exchange, product)
             if symbols is None:
                 self._contract_directory.request_refresh()
+                self._notify_market_sync()
                 raise MarketDataUnavailable("本地合约目录正在同步，请稍后重试候选查询")
             return symbols
         normalized_exchange = exchange.upper()

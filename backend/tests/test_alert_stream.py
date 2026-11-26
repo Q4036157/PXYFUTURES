@@ -64,6 +64,28 @@ def test_rollovers_are_coalesced_and_scanned_once_per_user_selection() -> None:
     asyncio.run(run())
 
 
+def test_market_sync_interests_follow_open_page_selections() -> None:
+    async def run() -> None:
+        service = AlertStreamService(
+            object(),
+            lambda *_args: {"signals": [], "requested": 0, "failed": 0},
+        )  # type: ignore[arg-type]
+        subscriber = service.register("user-1")
+        assert service.market_sync_interests() == []
+
+        await service.update(subscriber.id, frozenset({60, 300}), 7)
+        assert service.market_sync_interests() == [
+            ("user-1", frozenset({60, 300}), 7),
+        ]
+
+        await service.update(subscriber.id, frozenset(), 7)
+        assert service.market_sync_interests() == []
+        await service.unregister(subscriber.id)
+        await service.close()
+
+    asyncio.run(run())
+
+
 def test_websocket_authenticates_cookie_and_sends_initial_snapshot(monkeypatch) -> None:
     secret = "test-app-session-secret"
     monkeypatch.setattr(settings, "app_session_secret", secret)

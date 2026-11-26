@@ -416,3 +416,27 @@ def test_request_count_uses_only_two_fixed_lengths_to_avoid_serial_accumulation(
     assert lengths == {10, 1503}
     assert TqClient._request_count(60, 1503, None) == 1503
     assert TqClient._request_count(60, 5, KlineSyncState(1503, now)) == 5
+
+
+def test_recent_market_demands_expire_as_one_user_session_and_wake_sync() -> None:
+    client = TqClient()
+    notifications: list[int] = []
+    client.set_market_sync_notifier(lambda: notifications.append(1))
+
+    client.mark_market_bar_demand("user-1", "DCE.PP2701", 60, 700, now=100.0)
+    client.mark_market_group_demand("user-1", frozenset({60, 300}), 4, now=120.0)
+    client.mark_market_bar_demand("user-2", "CZCE.UR701", 300, 900, now=200.0)
+
+    bars, groups = client.active_market_demands(now=719.9)
+    assert {(item.symbol, item.duration_seconds, item.count) for item in bars} == {
+        ("DCE.PP2701", 60, 700), ("CZCE.UR701", 300, 900),
+    }
+    assert [(item.user_id, item.durations, item.group_id) for item in groups] == [
+        ("user-1", frozenset({60, 300}), 4),
+    ]
+    assert client.seconds_until_market_demand_expiry(now=719.9) == pytest.approx(0.1)
+
+    bars, groups = client.active_market_demands(now=799.9)
+    assert {(item.symbol, item.duration_seconds) for item in bars} == {("CZCE.UR701", 300)}
+    assert groups == []
+    assert len(notifications) == 3

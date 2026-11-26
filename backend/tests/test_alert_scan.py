@@ -4,6 +4,7 @@ from types import SimpleNamespace
 import pytest
 
 from app.api import signals
+from app.market.tq_client import TqClient
 from app.services.repository import ContractConfig, PeriodConfig
 
 
@@ -36,7 +37,10 @@ class StubRepository:
 
 def test_alert_scan_uses_current_user_and_selected_configured_periods(monkeypatch) -> None:
     repository = StubRepository()
-    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(config_repository=repository)))
+    client = TqClient()
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(
+        config_repository=repository, tq_client=client,
+    )))
 
     def fake_scan(repo, jobs):
         assert repo is repository
@@ -72,6 +76,10 @@ def test_alert_scan_uses_current_user_and_selected_configured_periods(monkeypatc
             "name": "SR701",
             "period": _period(1_800, "30分钟").__dict__,
         }
+    ]
+    _bars, groups = client.active_market_demands()
+    assert [(item.user_id, item.durations, item.group_id) for item in groups] == [
+        ("pxylh-user-42", frozenset({1_800, 3_600}), None),
     ]
 
 

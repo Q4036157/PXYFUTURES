@@ -13,6 +13,14 @@ from app.services.repository import ContractConfig, PeriodConfig
 
 
 class StubClient:
+    def __init__(self) -> None:
+        self.demands: list[tuple[str, str, int, int]] = []
+
+    def mark_market_bar_demand(
+        self, user_id: str, symbol: str, duration_seconds: int, count: int,
+    ) -> None:
+        self.demands.append((user_id, symbol, duration_seconds, count))
+
     def fetch_bars(
         self, symbol: str, duration_seconds: int, count: int, repository: object
     ) -> MarketBars:
@@ -23,6 +31,16 @@ def test_insufficient_history_explains_required_period() -> None:
     period = PeriodConfig(id=1, label="日线", duration_seconds=86400, m4=120, m3=200, m2=30, m1=10)
     with pytest.raises(ValueError, match="当前只有 197 根有效 K 线.*至少需要 201 根"):
         _snapshot(StubClient(), object(), "DCE.V2609", period)
+
+
+def test_signal_request_registers_its_market_subscription_demand() -> None:
+    client = StubClient()
+    period = PeriodConfig(id=1, label="日线", duration_seconds=86400, m4=120, m3=200, m2=30, m1=10)
+
+    with pytest.raises(ValueError, match="至少需要 201 根"):
+        _snapshot(client, object(), "DCE.V2609", period, "user-1")
+
+    assert client.demands == [("user-1", "DCE.V2609", 86_400, 501)]
 
 
 class CrossingClient:

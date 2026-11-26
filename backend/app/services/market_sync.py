@@ -4,17 +4,23 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from time import monotonic
 
 from app.market.boyi_kline import base_count_for, base_duration_for, should_rebuild_for_boyi
-from app.market.tq_client import MarketDataUnavailable, TqClient, TqCredentialsInvalid
-from app.services.repository import ConfigRepository, ContractConfig
+from app.market.tq_client import (
+    MarketBarDemand,
+    MarketDataUnavailable,
+    MarketGroupDemand,
+    TqClient,
+    TqCredentialsInvalid,
+)
+from app.services.repository import ConfigRepository, ContractConfig, PeriodConfig
 from app.services.runtime_notices import RuntimeNoticeLimiter
 
 logger = logging.getLogger(__name__)
 _STATE_LOOKBACK_BARS = 300
-_SYNC_INTERVAL_SECONDS = 60.0
+_SYNC_INTERVAL_SECONDS = 10.0
 _MAX_CACHED_BASE_BARS = 50_000
 _MARKET_EVENT_WAIT_SECONDS = 0.75
 
@@ -85,6 +91,84 @@ def build_market_sync_jobs(
     ]
 
 
+def build_active_market_sync_jobs(
+    repository: ConfigRepository,
+    bar_demands: list[MarketBarDemand],
+    group_demands: list[MarketGroupDemand],
+    stream_interests: list[tuple[str, frozenset[int], int | None]],
+    followup_rules: list[dict[str, object]],
+) -> list[MarketSyncJob]:
+    """只为近期行情请求、当前预警页面和已保存提醒建立实时订阅。"""
+    selected_groups = {
+        (demand.user_id, demand.durations, demand.group_id)
+        for demand in group_demands
+    }
+    selected_groups.update(stream_interests)
+
+    selected_periods: dict[
+        tuple[str, int], tuple[ContractConfig, dict[int, PeriodConfig]]
+    ] = {}
+
+    def include_periods(contract: ContractConfig, durations: set[int]) -> None:
+        key = (contract.symbol, contract.id)
+        selected = selected_periods.get(key)
+        if selected is None:
+            selected = (contract, {})
+            selected_periods[key] = selected
+        periods = selected[1]
+        for period in contract.periods:
+            if period.duration_seconds in durations:
+                periods[period.duration_seconds] = period
+
+    for user_id, durations, group_id in selected_groups:
+        for contract in repository.list_contracts(user_id):
+            if group_id is None or contract.group_id == group_id:
+                include_periods(contract, set(durations))
+
+    selected_followups: list[dict[str, object]] = []
+    seen_followups: set[int] = set()
+    for rule in followup_rules:
+        rule_id = int(rule["id"])
+        if rule_id in seen_followups:
+            continue
+        contract = repository.get_contract(str(rule["user_id"]), int(rule["contract_id"]))
+        if contract is None or contract.symbol != rule["symbol"]:
+            continue
+        duration = int(rule["duration_seconds"])
+        if not any(period.duration_seconds == duration for period in contract.periods):
+            continue
+        include_periods(contract, {duration})
+        selected_followups.append(rule)
+        seen_followups.add(rule_id)
+
+    contracts = [
+        replace(contract, periods=list(periods.values()))
+        for contract, periods in selected_periods.values()
+        if periods
+    ]
+    requested_counts = {
+        (job.symbol, job.duration_seconds): job.count
+        for job in build_market_sync_jobs(contracts, selected_followups)
+    }
+
+    for demand in bar_demands:
+        source_duration = demand.duration_seconds
+        source_count = demand.count
+        if should_rebuild_for_boyi(source_duration):
+            source_duration = base_duration_for(source_duration)
+            source_count = min(
+                _MAX_CACHED_BASE_BARS,
+                base_count_for(demand.duration_seconds, source_count, source_duration),
+            )
+        key = (demand.symbol, source_duration)
+        requested_counts[key] = max(requested_counts.get(key, 0), source_count)
+
+    return [
+        MarketSyncJob(symbol=symbol, duration_seconds=duration, count=count)
+        for (symbol, duration), count in sorted(requested_counts.items())
+    ]
+
+
 async def sync_all_market_data(
     client: TqClient,
     repository: ConfigRepository,
@@ -128,30 +212,107 @@ async def run_market_sync_loop(
     stop_event: asyncio.Event,
     interval_seconds: float = _SYNC_INTERVAL_SECONDS,
     on_rollover: Callable[[MarketSyncEvent], Awaitable[None]] | None = None,
+    active_stream_interests: Callable[[], list[tuple[str, frozenset[int], int | None]]] | None = None,
+    wake_event: asyncio.Event | None = None,
 ) -> None:
-    """持续推进天勤事件循环，并在新K线出现时立即通知预警层。"""
-    logger.info("后台行情事件同步已启动，订阅刷新间隔 %.0f 秒", interval_seconds)
+    """仅推进活跃页面、近期请求及提醒所需行情；空闲时关闭天勤连接。"""
+    logger.info("按需行情同步已启动，需求刷新间隔 %.0f 秒", interval_seconds)
     jobs: list[MarketSyncJob] = []
     refresh_deadline = 0.0
     notices = RuntimeNoticeLimiter(logger)
+    active_scope: dict[tuple[str, int], int] = {}
+    blocked_revision: int | None = None
+
+    async def wait_for_change(timeout: float) -> None:
+        if wake_event is None:
+            try:
+                await asyncio.wait_for(stop_event.wait(), timeout=max(0.01, timeout))
+            except TimeoutError:
+                pass
+            return
+        if wake_event.is_set():
+            wake_event.clear()
+            return
+        stop_task = asyncio.create_task(stop_event.wait())
+        wake_task = asyncio.create_task(wake_event.wait())
+        done, pending = await asyncio.wait(
+            (stop_task, wake_task),
+            timeout=max(0.01, timeout),
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        if wake_task in done:
+            wake_event.clear()
+
+    def wait_timeout() -> float:
+        expiry = client.seconds_until_market_demand_expiry()
+        return interval_seconds if expiry is None else min(interval_seconds, expiry)
+
     while not stop_event.is_set():
-        refresh_directory = getattr(client, "refresh_contract_directory", None)
-        if refresh_directory is not None:
-            await asyncio.to_thread(refresh_directory)
+        if wake_event is not None and wake_event.is_set():
+            wake_event.clear()
+            refresh_deadline = 0.0
         now = monotonic()
         if now >= refresh_deadline:
-            contracts = await asyncio.to_thread(repository.list_all_contracts)
+            bar_demands, group_demands = client.active_market_demands()
+            streams = active_stream_interests() if active_stream_interests else []
             followup_rules = await asyncio.to_thread(repository.list_followup_alerts)
-            jobs = build_market_sync_jobs(contracts, followup_rules)
+            jobs = build_active_market_sync_jobs(
+                repository,
+                bar_demands,
+                group_demands,
+                streams,
+                followup_rules,
+            )
             refresh_deadline = now + interval_seconds
-            logger.info("后台行情订阅已刷新: 候选基础订阅=%d", len(jobs))
+            logger.info(
+                "按需行情订阅已刷新: 基础订阅=%d 活跃合约请求=%d 活跃分组=%d 持续提醒=%d",
+                len(jobs), len(bar_demands), len(group_demands) + len(streams), len(followup_rules),
+            )
+
+        directory_pending = client.contract_directory_refresh_requested()
+        directory_stale = bool(jobs) and client.contract_directory_needs_refresh()
+        refresh_directory = getattr(client, "refresh_contract_directory", None)
 
         if not jobs:
-            try:
-                await asyncio.wait_for(stop_event.wait(), timeout=min(interval_seconds, 1.0))
-            except TimeoutError:
-                continue
-            break
+            if directory_pending and refresh_directory is not None and blocked_revision is None:
+                await asyncio.to_thread(refresh_directory)
+            if active_scope or directory_pending:
+                await asyncio.to_thread(client.close)
+                active_scope = {}
+            await wait_for_change(wait_timeout())
+            refresh_deadline = 0.0
+            continue
+
+        if blocked_revision is not None and client.credential_revision == blocked_revision:
+            await wait_for_change(wait_timeout())
+            refresh_deadline = 0.0
+            continue
+        blocked_revision = None
+
+        if (directory_pending or directory_stale) and refresh_directory is not None:
+            await asyncio.to_thread(refresh_directory)
+
+        new_scope = {
+            (job.symbol, job.duration_seconds): job.count
+            for job in jobs
+        }
+        scope_shrank = any(
+            key not in new_scope or new_scope[key] < count
+            for key, count in active_scope.items()
+        )
+        if active_scope and scope_shrank:
+            # TqApi has no per-series unsubscribe; rebuild it when demand contracts.
+            logger.info(
+                "行情需求收缩，释放过期订阅: 原序列=%d 当前序列=%d",
+                len(active_scope), len(new_scope),
+            )
+            await asyncio.to_thread(client.close)
+            active_scope = {}
+        active_scope = new_scope
 
         try:
             event = await asyncio.to_thread(
@@ -163,14 +324,8 @@ async def run_market_sync_loop(
         except TqCredentialsInvalid as exc:
             blocked_revision = client.credential_revision
             logger.warning("后台行情认证已暂停: %s；等待重新保存天勤账号", exc)
-            while (
-                not stop_event.is_set()
-                and client.credential_revision == blocked_revision
-            ):
-                try:
-                    await asyncio.wait_for(stop_event.wait(), timeout=1.0)
-                except TimeoutError:
-                    pass
+            await wait_for_change(wait_timeout())
+            refresh_deadline = 0.0
             continue
         except Exception as exc:  # noqa: BLE001
             notices.warning(
@@ -195,4 +350,5 @@ async def run_market_sync_loop(
                     received_at_ns=event.received_at_ns,
                 )
             )
-    logger.info("后台行情事件同步已停止")
+    await asyncio.to_thread(client.close)
+    logger.info("按需行情同步已停止")

@@ -42,9 +42,20 @@ logger = logging.getLogger(__name__)
 async def lifespan(app: FastAPI):
     app.state.config_repository = ConfigRepository()
     app.state.tq_client = TqClient(LocalContractDirectory(settings.data_dir / "contract-directory.json"))
+    app.state.market_sync_wake = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    def wake_market_sync() -> None:
+        try:
+            loop.call_soon_threadsafe(app.state.market_sync_wake.set)
+        except RuntimeError:
+            logger.debug("行情同步事件循环已关闭")
+
+    app.state.tq_client.set_market_sync_notifier(wake_market_sync)
     app.state.alert_stream = AlertStreamService(
         app.state.config_repository,
         partial(signals.scan_cached_alerts_for_user, client=app.state.tq_client),
+        on_interest_changed=wake_market_sync,
     )
     app.state.followup_alerts = FollowupAlertService(
         app.state.config_repository,
@@ -67,6 +78,8 @@ async def lifespan(app: FastAPI):
             app.state.config_repository,
             app.state.market_sync_stop,
             on_rollover=publish_rollovers,
+            active_stream_interests=app.state.alert_stream.market_sync_interests,
+            wake_event=app.state.market_sync_wake,
         ),
         name="market-data-sync",
     )
@@ -80,6 +93,7 @@ async def lifespan(app: FastAPI):
         yield
     finally:
         app.state.market_sync_stop.set()
+        app.state.market_sync_wake.set()
         await app.state.market_sync_task
         app.state.followup_alerts.wake()
         await app.state.followup_alert_task

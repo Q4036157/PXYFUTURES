@@ -136,8 +136,17 @@ def _snapshot(
     repository: ConfigRepository,
     symbol: str,
     period: PeriodConfig,
+    user_id: str | None = None,
 ) -> dict[str, object]:
     config = MovingAverageConfig(m4=period.m4, m3=period.m3, m2=period.m2, m1=period.m1)
+    mark_demand = getattr(client, "mark_market_bar_demand", None)
+    if user_id and mark_demand is not None:
+        mark_demand(
+            user_id,
+            symbol,
+            period.duration_seconds,
+            config.required_bars + _ALERT_STATE_LOOKBACK_BARS,
+        )
     market_bars = client.fetch_bars(
         symbol,
         period.duration_seconds,
@@ -541,7 +550,7 @@ async def get_signals(
         }
     period_results = await asyncio.gather(
         *(
-            asyncio.to_thread(_snapshot, client, repository, contract.symbol, period)
+            asyncio.to_thread(_snapshot, client, repository, contract.symbol, period, user_id)
             for period in contract.periods
         ),
         return_exceptions=True,
@@ -591,11 +600,14 @@ async def scan_alerts(
 ) -> dict[str, object]:
     """批量计算当前用户自选合约中已配置的预警周期。"""
     repository: ConfigRepository = request.app.state.config_repository
+    client = getattr(request.app.state, "tq_client", None)
+    if body.durations and isinstance(client, TqClient):
+        client.mark_market_group_demand(user_id, frozenset(body.durations), body.group_id)
     return await asyncio.to_thread(
         scan_cached_alerts_for_user,
         repository,
         user_id,
         frozenset(body.durations),
         body.group_id,
-        client=getattr(request.app.state, "tq_client", None),
+        client=client,
     )

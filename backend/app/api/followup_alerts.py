@@ -77,6 +77,10 @@ async def create_rule(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    service.wake()
+    wake = getattr(request.app.state, "market_sync_wake", None)
+    if wake is not None:
+        wake.set()
     return {"created_id": rule_id, "rules": await asyncio.to_thread(service.list_rules, user_id)}
 
 
@@ -112,4 +116,8 @@ async def delete_rule(
     )
     if not deleted:
         raise HTTPException(status_code=404, detail="条件单不存在")
+    _service(request).wake()
+    wake = getattr(request.app.state, "market_sync_wake", None)
+    if wake is not None:
+        wake.set()
     return Response(status_code=204)

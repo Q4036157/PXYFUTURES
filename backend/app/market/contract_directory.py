@@ -137,6 +137,10 @@ class LocalContractDirectory:
         with self._lock:
             self._refresh_requested = True
 
+    def refresh_requested(self) -> bool:
+        with self._lock:
+            return self._refresh_requested
+
     def validation_ready(self) -> bool:
         with self._lock:
             return bool(self._records) and time() - self._updated_at <= VALIDATION_MAX_AGE_SECONDS

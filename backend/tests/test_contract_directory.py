@@ -168,16 +168,28 @@ def test_sdk_metadata_preserves_delivery_suffix_in_complete_directory(tmp_path):
     assert restored.candidates("DCE", "L") == []
 
 
-def test_directory_refresh_runs_even_when_no_contract_is_configured():
+def test_requested_directory_refresh_runs_without_contracts():
     stop = asyncio.Event()
     calls = []
     class Client:
+        @staticmethod
+        def active_market_demands():
+            return [], []
+        @staticmethod
+        def seconds_until_market_demand_expiry():
+            return None
+        @staticmethod
+        def contract_directory_refresh_requested():
+            return True
+        @staticmethod
+        def contract_directory_needs_refresh():
+            return False
         def refresh_contract_directory(self):
             calls.append("refresh")
             stop.set()
+        def close(self):
+            pass
     class Repository:
-        def list_all_contracts(self):
-            return []
         def list_followup_alerts(self):
             return []
     asyncio.run(run_market_sync_loop(Client(), Repository(), stop))

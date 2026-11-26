@@ -90,10 +90,18 @@ class FollowupAlertService:
                 notices.recover("followup-scan", "二级条件单扫描已恢复")
             except Exception:  # noqa: BLE001
                 notices.warning("followup-scan", "二级条件单扫描失败，将自动重试", exc_info=True)
-            try:
-                await asyncio.wait_for(self._wake.wait(), timeout=5)
-            except TimeoutError:
-                pass
+            has_rules = bool(await asyncio.to_thread(self.repository.list_followup_alerts))
+            wake_task = asyncio.create_task(self._wake.wait())
+            stop_task = asyncio.create_task(stop.wait())
+            _, pending = await asyncio.wait(
+                (wake_task, stop_task),
+                timeout=5 if has_rules else None,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
 
     @staticmethod
     def matches(rule: Rule, signal: Rule) -> bool:

@@ -34,9 +34,15 @@ class AlertSubscriber:
 class AlertStreamService:
     """维护网页订阅，并将同一轮多品种收K合并成一条消息。"""
 
-    def __init__(self, repository: ConfigRepository, scanner: AlertScanner) -> None:
+    def __init__(
+        self,
+        repository: ConfigRepository,
+        scanner: AlertScanner,
+        on_interest_changed: Callable[[], None] | None = None,
+    ) -> None:
         self._repository = repository
         self._scanner = scanner
+        self._on_interest_changed = on_interest_changed
         self._subscribers: dict[str, AlertSubscriber] = {}
         self._pending_sources: dict[tuple[str, int], int] = {}
         self._pending_received_at_ns = 0
@@ -46,12 +52,14 @@ class AlertStreamService:
     def register(self, user_id: str) -> AlertSubscriber:
         subscriber = AlertSubscriber(id=uuid4().hex, user_id=user_id)
         self._subscribers[subscriber.id] = subscriber
+        self._notify_interest_changed()
         logger.info("预警实时连接已建立: user=%s connections=%d", user_id, len(self._subscribers))
         return subscriber
 
     async def unregister(self, subscriber_id: str) -> None:
         subscriber = self._subscribers.pop(subscriber_id, None)
         if subscriber is not None:
+            self._notify_interest_changed()
             logger.info(
                 "预警实时连接已关闭: user=%s connections=%d",
                 subscriber.user_id,
@@ -69,6 +77,7 @@ class AlertStreamService:
         subscriber.group_id = group_id
         subscriber.selection_version = selection_version
         subscriber.revision += 1
+        self._notify_interest_changed()
         revision = subscriber.revision
         payload = await asyncio.to_thread(
             self._scanner,
@@ -93,6 +102,14 @@ class AlertStreamService:
         subscriber = self._subscribers.get(subscriber_id)
         if subscriber is not None:
             self._offer(subscriber, {"type": event_type})
+
+    def market_sync_interests(self) -> list[tuple[str, frozenset[int], int | None]]:
+        """仅暴露当前已选周期的在线页面，供行情后台限定订阅范围。"""
+        return [
+            (subscriber.user_id, subscriber.durations, subscriber.group_id)
+            for subscriber in self._subscribers.values()
+            if subscriber.durations
+        ]
 
     async def publish_rollovers(self, event: MarketSyncEvent) -> None:
         """聚合同一收盘时刻分批到达的多个品种，避免重复扫描。"""
@@ -127,6 +144,10 @@ class AlertStreamService:
             except asyncio.CancelledError:
                 pass
         self._subscribers.clear()
+
+    def _notify_interest_changed(self) -> None:
+        if self._on_interest_changed is not None:
+            self._on_interest_changed()
 
     async def _flush_after_delay(self) -> None:
         await asyncio.sleep(_ROLLOVER_COALESCE_SECONDS)
