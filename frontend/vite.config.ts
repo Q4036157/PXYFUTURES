@@ -31,11 +31,17 @@ export default defineConfig(({ mode }) => {
             protocol: 'wss',
             host: 'pxy.xyz.hr',
             clientPort: 443,
-            path: env.VITE_HMR_PATH || '/futures-app/__vite_hmr',
+            path: env.VITE_HMR_PATH || '__vite_hmr',
           }
         : undefined,
       watch: sharedHmr ? { usePolling: true, interval: 300 } : undefined,
       proxy: {
+        '/futures-app/api': {
+          target: env.VITE_API_PROXY_TARGET || 'http://127.0.0.1:3022',
+          changeOrigin: true,
+          ws: true,
+          rewrite: (path) => path.replace(/^\/futures-app/, ''),
+        },
         '/api': {
           target: env.VITE_API_PROXY_TARGET || 'http://127.0.0.1:3022',
           changeOrigin: true,

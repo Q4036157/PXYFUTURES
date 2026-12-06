@@ -22,6 +22,6 @@ echo.
 
 start "[手动开发] 智能期货后端 (3022)" cmd /k "cd /d ""%BACKEND%"" && set ""PYTHONPATH=%BACKEND%;%BACKEND%\.venv\Lib\site-packages"" && set ""PYTHONUTF8=1"" && set ""PYTHONIOENCODING=utf-8"" && ""%PYTHON%"" -X utf8 -m uvicorn app.main:app --host 127.0.0.1 --port 3022"
 
-start "[手动开发] 智能期货前端 (3021)" cmd /k "cd /d ""%FRONTEND%"" && set ""VITE_DEV_PORT=3021"" && set ""VITE_API_PROXY_TARGET=http://127.0.0.1:3022"" && set ""VITE_BASE_PATH=/futures-app/"" && set ""PXY_SHARED_HMR=true"" && set ""VITE_HMR_PATH=/futures-app/__vite_hmr"" && call npm.cmd run dev -- --host 127.0.0.1 --port 3021 --strictPort"
+start "[手动开发] 智能期货前端 (3021)" cmd /k "cd /d ""%FRONTEND%"" && set ""VITE_DEV_PORT=3021"" && set ""VITE_API_PROXY_TARGET=http://127.0.0.1:3022"" && set ""VITE_BASE_PATH=/futures-app/"" && set ""VITE_API_BASE_URL=/futures-app/api"" && set ""PXY_SHARED_HMR=true"" && set ""VITE_HMR_PATH=__vite_hmr"" && call npm.cmd run dev -- --host 127.0.0.1 --port 3021 --strictPort"
 
 exit /b 0
