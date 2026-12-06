@@ -21,7 +21,11 @@ export default defineConfig(({ mode }) => {
       host: sharedHmr ? '127.0.0.1' : undefined,
       port,
       strictPort: sharedHmr,
-      allowedHosts: sharedHmr ? ['pxy.xyz.hr'] : undefined,
+      allowedHosts: sharedHmr ? ['pxy.xyz.hr', '127.0.0.1', 'localhost'] : undefined,
+      fs: {
+        strict: true,
+        allow: [fileURLToPath(new URL('.', import.meta.url))],
+      },
       hmr: sharedHmr
         ? {
             protocol: 'wss',
